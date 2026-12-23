@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "nitori.chezmoi",
+  "name": "chezmoi",
+  "version": "0.1.0",
+  "author": "nitori",
+  "license": "MIT",
+  "description": "chezmoi in the Omarchy bar: see how the config repository, its remote and your files differ, and pull, apply, re-add, commit and push one step at a time.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "chezmoi",
+    "description": "Config sync status, with one button per step.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

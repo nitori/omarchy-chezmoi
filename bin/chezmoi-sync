@@ -1,0 +1,473 @@
+#!/usr/bin/env -S python3 -I
+"""chezmoi-sync: what the chezmoi repository, its remote and the managed files
+have to say to each other, as JSON for the Omarchy bar panel.
+
+`status` and `diff` only read (`status --fetch` also asks the remote what is
+new, which changes no file). Every other command does exactly one thing, and
+nothing is ever applied, committed or pushed as a side effect of another.
+
+Standard library only, so the plugin works as soon as it is cloned.
+"""
+
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+MAX_FILES = 200
+MAX_COMMITS = 20
+MAX_DIFF_LINES = 400
+MAX_LINE = 400
+
+# Tests point chezmoi at a throwaway source, destination and state.
+CHEZMOI = ["chezmoi"] + shlex.split(os.environ.get("CHEZMOI_SYNC_ARGS", ""))
+
+GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C", GIT_OPTIONAL_LOCKS="0")
+
+
+class Failure(Exception):
+    pass
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def run(argv, cwd=None, timeout=60, env=None, binary=False):
+    """Runs a command and returns (exit code, stdout, stderr)."""
+    try:
+        done = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=timeout)
+    except FileNotFoundError:
+        raise Failure(f"{argv[0]} is not installed")
+    except subprocess.TimeoutExpired:
+        raise Failure(f"{argv[0]} took too long")
+    out = done.stdout if binary else done.stdout.decode("utf-8", "replace")
+    return done.returncode, out, done.stderr.decode("utf-8", "replace")
+
+
+def last_line(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1][:300] if lines else ""
+
+
+def chezmoi(*args, timeout=60, binary=False):
+    return run(CHEZMOI + ["--no-tty", "--no-pager", "--color=false"] + list(args), timeout=timeout, binary=binary)
+
+
+def chezmoi_ok(*args, timeout=60):
+    code, out, err = chezmoi(*args, timeout=timeout)
+    if code != 0:
+        raise Failure(last_line(err) or last_line(out) or "chezmoi failed")
+    return out
+
+
+def git(source, *args, timeout=60):
+    return run(["git", "-C", str(source)] + list(args), timeout=timeout, env=GIT_ENV)
+
+
+def git_ok(source, *args, timeout=60):
+    code, out, err = git(source, *args, timeout=timeout)
+    if code != 0:
+        raise Failure(last_line(err) or last_line(out) or "git failed")
+    return out
+
+
+def source_dir():
+    source = Path(chezmoi_ok("source-path").strip())
+    if not source.is_dir():
+        raise Failure("chezmoi has no repository yet: run chezmoi init")
+    return source
+
+
+def dest_dir():
+    return Path(chezmoi_ok("target-path").strip())
+
+
+def git_dir(source):
+    code, out, _ = git(source, "rev-parse", "--absolute-git-dir")
+    return Path(out.strip()) if code == 0 and out.strip() else None
+
+
+def rebasing(gitdir):
+    return bool(gitdir) and ((gitdir / "rebase-merge").exists() or (gitdir / "rebase-apply").exists())
+
+
+# ---- Reading ---------------------------------------------------------------------
+
+
+def repo_state(source):
+    """Branch, distance to the upstream, and what is uncommitted in the repository."""
+    state = {"branch": "", "upstream": "", "ahead": 0, "behind": 0, "dirty": [], "conflicts": []}
+    code, out, err = git(source, "status", "--porcelain=v2", "--branch", "--untracked-files=all")
+    if code != 0:
+        raise Failure(last_line(err) or "git status failed")
+    for line in out.splitlines():
+        if line.startswith("# branch.head "):
+            state["branch"] = line[14:]
+        elif line.startswith("# branch.upstream "):
+            state["upstream"] = line[18:]
+        elif line.startswith("# branch.ab "):
+            parts = line[12:].split()
+            if len(parts) == 2:
+                state["ahead"] = abs(int(parts[0]))
+                state["behind"] = abs(int(parts[1]))
+        elif line.startswith("1 "):
+            fields = line.split(" ", 8)
+            if len(fields) == 9:
+                state["dirty"].append({"path": fields[8], "code": fields[1]})
+        elif line.startswith("2 "):
+            fields = line.split(" ", 9)
+            if len(fields) == 10:
+                state["dirty"].append({"path": fields[9].split("\t")[0], "code": fields[1]})
+        elif line.startswith("u "):
+            fields = line.split(" ", 10)
+            if len(fields) == 11:
+                state["conflicts"].append(fields[10])
+        elif line.startswith("? "):
+            state["dirty"].append({"path": line[2:], "code": "??"})
+    state["dirty"] = state["dirty"][:MAX_FILES]
+    state["conflicts"] = state["conflicts"][:MAX_FILES]
+    return state
+
+
+def commits(source, span):
+    code, out, _ = git(source, "log", f"--max-count={MAX_COMMITS}", "--format=%h%x09%s", span)
+    if code != 0:
+        return []
+    rows = []
+    for line in out.splitlines():
+        short, _, subject = line.partition("\t")
+        rows.append({"hash": short[:16], "subject": subject[:200]})
+    return rows
+
+
+def written_hashes():
+    """What chezmoi last wrote to each file, by absolute path."""
+    code, out, _ = chezmoi("state", "dump", "--format=json")
+    if code != 0:
+        return {}
+    try:
+        entries = json.loads(out).get("entryState", {})
+    except ValueError:
+        return {}
+    return {path: entry.get("contentsSHA256", "") for path, entry in entries.items() if isinstance(entry, dict)}
+
+
+def target_hash(path):
+    code, out, _ = chezmoi("cat", path, binary=True)
+    return hashlib.sha256(out).hexdigest() if code == 0 else ""
+
+
+def file_states(dest):
+    """Managed files that differ from the repository, and which side moved.
+
+    chezmoi's first column says the file changed since chezmoi last wrote it;
+    the second says apply would change it. When both are set the file was
+    edited here, and the repository's version either stayed where it was
+    ("local") or moved as well ("both"). Comparing the repository's version
+    with what chezmoi last wrote tells the two apart.
+    """
+    out = chezmoi_ok("status", "--path-style=absolute")
+    written = None
+    home = str(Path.home())
+    rows = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        first, second, path = line[0], line[1], line[3:]
+        if not path.startswith("/"):
+            continue
+        if second == " ":
+            continue  # Nothing for apply to do: not a difference worth showing.
+        if first == " ":
+            kind = "incoming"
+        else:
+            if written is None:
+                written = written_hashes()
+            before = written.get(path, "")
+            kind = "both" if before and target_hash(path) != before else "local"
+        name = "~" + path[len(home):] if path.startswith(home + "/") else path
+        rows.append({"path": path, "name": name, "first": first, "second": second, "kind": kind})
+    return rows[:MAX_FILES]
+
+
+def cmd_status(args):
+    fetch = "--fetch" in args
+    result = {"ok": True, "version": VERSION, "fetched": False, "fetchError": ""}
+    source = source_dir()
+    result["source"] = str(source)
+    gitdir = git_dir(source)
+    result["git"] = gitdir is not None
+    if gitdir:
+        code, remotes, _ = git(source, "remote")
+        result["remote"] = bool(remotes.strip())
+        if fetch and result["remote"]:
+            code, out, err = git(source, "fetch", "--quiet", timeout=45)
+            result["fetched"] = code == 0
+            if code != 0:
+                result["fetchError"] = last_line(err) or "fetch failed"
+        result.update(repo_state(source))
+        result["rebase"] = rebasing(gitdir)
+        if result["upstream"]:
+            result["incoming"] = commits(source, "HEAD..@{upstream}") if result["behind"] else []
+            result["outgoing"] = commits(source, "@{upstream}..HEAD") if result["ahead"] else []
+    try:
+        result["files"] = file_states(dest_dir())
+        result["filesError"] = ""
+    except Failure as failure:
+        # Conflict markers from a stopped rebase can keep chezmoi from reading a file.
+        result["files"] = []
+        result["filesError"] = str(failure)
+    emit(result)
+
+
+def managed_path(path):
+    """Only files chezmoi manages are ever diffed, applied or re-added."""
+    if not path.startswith("/"):
+        raise Failure("not an absolute path")
+    managed = chezmoi_ok("managed", "--path-style=absolute", "--include=files,symlinks").splitlines()
+    if path not in managed:
+        raise Failure("chezmoi does not manage that file")
+    return path
+
+
+def cmd_diff(args):
+    reverse = "--reverse" in args
+    paths = [arg for arg in args if not arg.startswith("--")]
+    if len(paths) != 1:
+        raise Failure("diff takes one file")
+    path = managed_path(paths[0])
+    flags = ["diff", "--use-builtin-diff"] + (["--reverse"] if reverse else []) + [path]
+    code, out, err = chezmoi(*flags)
+    if code != 0:
+        raise Failure(last_line(err) or "chezmoi diff failed")
+    lines = [line for line in out.splitlines()
+             if not line.startswith(("diff --git", "index ", "--- ", "+++ ", "old mode", "new mode"))]
+    emit({"ok": True, "path": path, "reverse": reverse, "truncated": len(lines) > MAX_DIFF_LINES,
+          "lines": [line[:MAX_LINE] for line in lines[:MAX_DIFF_LINES]]})
+
+
+# ---- Changing --------------------------------------------------------------------
+
+
+def managed_paths(args, verb):
+    """One or more managed files. There is no "everything": the panel names each file."""
+    if not args or len(args) > MAX_FILES:
+        raise Failure(f"{verb} takes the files to act on")
+    for arg in args:
+        if not arg.startswith("/"):
+            raise Failure("not an absolute path")
+    managed = set(chezmoi_ok("managed", "--path-style=absolute", "--include=files,symlinks").splitlines())
+    for arg in args:
+        if arg not in managed:
+            raise Failure("chezmoi does not manage that file")
+    return list(args)
+
+
+def cmd_apply(args):
+    """Repository to file. --force: the panel asked first, chezmoi must not."""
+    chezmoi_ok("apply", "--force", *managed_paths(args, "apply"), timeout=120)
+    emit({"ok": True})
+
+
+def cmd_readd(args):
+    """File to repository. Leaves the change uncommitted."""
+    chezmoi_ok("re-add", *managed_paths(args, "re-add"), timeout=120)
+    emit({"ok": True})
+
+
+def cmd_pull(args):
+    """Brings the repository up to date, and no further: nothing is applied."""
+    source = source_dir()
+    gitdir = git_dir(source)
+    if not gitdir:
+        raise Failure("the chezmoi repository is not a git repository")
+    if rebasing(gitdir):
+        raise Failure("a rebase is already in progress")
+    state = repo_state(source)
+    if state["dirty"] or state["conflicts"]:
+        raise Failure("commit the repository's changes first")
+    code, out, err = git(source, "pull", "--rebase", timeout=120)
+    if code != 0:
+        if rebasing(gitdir):
+            emit({"ok": False, "rebase": True, "error": "the rebase stopped on a conflict"})
+            return 1
+        raise Failure(last_line(err) or last_line(out) or "git pull failed")
+    emit({"ok": True})
+
+
+def cmd_rebase_abort(args):
+    source = source_dir()
+    git_ok(source, "rebase", "--abort")
+    emit({"ok": True})
+
+
+def cmd_commit(args):
+    if len(args) != 1 or not args[0].strip():
+        raise Failure("commit takes a message")
+    source = source_dir()
+    gitdir = git_dir(source)
+    if rebasing(gitdir):
+        raise Failure("finish or abort the rebase first")
+    git_ok(source, "add", "--all")
+    git_ok(source, "commit", "--quiet", "--message", args[0].strip()[:500])
+    emit({"ok": True})
+
+
+def cmd_push(args):
+    source = source_dir()
+    git_ok(source, "push", "--quiet", timeout=120)
+    emit({"ok": True})
+
+
+# ---- Handing over ----------------------------------------------------------------
+
+
+def spawn(argv, cwd=None):
+    """Starts a program in its own process group, so it outlives whoever asked for it."""
+    null = subprocess.DEVNULL
+    subprocess.Popen(argv, cwd=cwd, stdin=null, stdout=null, stderr=null, process_group=0)
+
+
+def terminal(source, command=None, title="chezmoi"):
+    argv = ["xdg-terminal-exec", f"--dir={source}", f"--title={title}"]
+    if command:
+        argv += ["--"] + command
+    spawn(argv, cwd=str(source))
+
+
+def cmd_terminal(args):
+    terminal(source_dir())
+    emit({"ok": True})
+
+
+def cmd_merge(args):
+    """Three-way merge of one file, in a terminal, with chezmoi's merge tool."""
+    if len(args) != 1:
+        raise Failure("merge takes one file")
+    path = managed_path(args[0])
+    terminal(source_dir(), CHEZMOI + ["merge", path], title="chezmoi merge")
+    emit({"ok": True})
+
+
+def describe(source, path):
+    """The situation in words, for an agent that has not seen the panel."""
+    gitdir = git_dir(source)
+    lines = [
+        f"I keep my config files in sync between machines with chezmoi. Its repository is {source} "
+        "(you are in it), and it manages files in my home directory.",
+        "",
+        "Current state:",
+    ]
+    if gitdir:
+        state = repo_state(source)
+        lines.append(f"- Branch {state['branch'] or '?'}, upstream {state['upstream'] or 'none'}: "
+                     f"{state['ahead']} commit(s) to push, {state['behind']} to pull.")
+        if rebasing(gitdir):
+            lines.append("- A `git pull --rebase` stopped part-way: a rebase is in progress.")
+        if state["conflicts"]:
+            lines.append("- Files with conflict markers: " + ", ".join(state["conflicts"][:20]))
+        if state["dirty"]:
+            lines.append("- Uncommitted in the repository: " + ", ".join(d["path"] for d in state["dirty"][:20]))
+    try:
+        files = file_states(dest_dir())
+    except Failure as failure:
+        files = []
+        lines.append(f"- `chezmoi status` fails: {failure}")
+    words = {"local": "edited on this machine only", "incoming": "changed in the repository only",
+             "both": "changed both on this machine and in the repository"}
+    for entry in files[:40]:
+        lines.append(f"- {entry['name']}: {words.get(entry['kind'], entry['kind'])}")
+    if not files:
+        lines.append("- No managed file differs from the repository.")
+    lines.append("")
+    if path:
+        lines.append(f"I want help with {path} in particular.")
+    lines += [
+        "Please look at the state yourself (`chezmoi status`, `chezmoi diff`, `git status`, `git log`), "
+        "explain what differs and why, and propose how to resolve it.",
+        "Ask me before every step that changes something: do not run `chezmoi apply`, `chezmoi re-add`, "
+        "`git commit`, `git rebase --continue`, `git push` or edit a file until I agree to that step. "
+        "Never force-push.",
+    ]
+    return "\n".join(lines)
+
+
+# Each agent's ordinary interactive mode, which asks before it changes anything.
+AGENT_COMMANDS = {
+    "claude": lambda prompt: ["claude", prompt],
+    "codex": lambda prompt: ["codex", prompt],
+    "opencode": lambda prompt: ["opencode", "--prompt", prompt],
+}
+
+
+def default_agent():
+    try:
+        code, out, _ = run(["omarchy-default-agent"], timeout=10)
+    except Failure:
+        return ""
+    return out.strip() if code == 0 else ""
+
+
+def cmd_ask(args):
+    """Opens a coding agent in the repository with the situation as its first message."""
+    if len(args) > 1:
+        raise Failure("ask takes at most one file")
+    path = managed_path(args[0]) if args else ""
+    source = source_dir()
+    prompt = describe(source, path)
+    agent = default_agent()
+    command = AGENT_COMMANDS.get(agent)
+    if command and shutil.which(agent):
+        terminal(source, command(prompt), title="chezmoi help")
+        emit({"ok": True, "agent": agent, "clipboard": False})
+        return
+    # No agent this knows how to start with a prompt: leave it ready to paste.
+    if shutil.which("wl-copy"):
+        subprocess.run(["wl-copy"], input=prompt.encode(), timeout=10, check=False)
+    terminal(source)
+    emit({"ok": True, "agent": "", "clipboard": True})
+
+
+def cmd_prompt(args):
+    """Prints what `ask` would send, without starting anything."""
+    path = managed_path(args[0]) if args else ""
+    emit({"ok": True, "prompt": describe(source_dir(), path)})
+
+
+COMMANDS = {
+    "status": cmd_status,
+    "diff": cmd_diff,
+    "apply": cmd_apply,
+    "re-add": cmd_readd,
+    "pull": cmd_pull,
+    "rebase-abort": cmd_rebase_abort,
+    "commit": cmd_commit,
+    "push": cmd_push,
+    "terminal": cmd_terminal,
+    "merge": cmd_merge,
+    "ask": cmd_ask,
+    "prompt": cmd_prompt,
+}
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in COMMANDS:
+        print("usage: chezmoi-sync " + "|".join(COMMANDS) + " [args]", file=sys.stderr)
+        return 2
+    try:
+        return COMMANDS[argv[1]](argv[2:]) or 0
+    except Failure as failure:
+        emit({"ok": False, "error": str(failure)})
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
